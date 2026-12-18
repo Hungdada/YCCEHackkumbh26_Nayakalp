@@ -288,37 +288,35 @@ def _render_markdown(d: dict) -> dict:
 
     # ---- O ----
     sig_lines = [
-        f"- **{s['signature']}** — {_pct(s['contribution_pct'])} of the mutational burden "
-        f"({_num(s['estimated_mutations'], 1)} estimated mutations)"
-        for s in o["top_signatures"]
+        f"- **{s['signature']}** — {_pct(s['contribution_pct'])} ({_num(s['estimated_mutations'], 1)} mutations)"
+        for s in o["top_signatures"][:3]
     ]
     pw_lines = [
-        f"- **{p_['pathway_name']}** (`{p_['pathway_id']}`) — {p_['hit_count']}/{p_['pathway_size']} "
-        f"genes mutated, {_pval(p_['p_value'])}"
+        f"- **{p_['pathway_name']}** — {p_['hit_count']}/{p_['pathway_size']} genes, {_pval(p_['p_value'])}"
         + (f", q = {_num(p_['q_value'], 4)}" if p_.get("q_value") is not None else "")
-        for p_ in o["top_pathways"]
+        for p_ in o["top_pathways"][:3]
     ]
     hub_lines = [
-        f"- **{h['gene']}** — unmutated hub, {h['connected_mutated_count']} mutated neighbours "
-        f"of degree {h['degree']} (mean STRING score {_num(h['avg_ppi_score'], 3)})"
-        for h in o["network_hubs"]
+        f"- **{h['gene']}** — {h['connected_mutated_count']} mutated neighbours, degree {h['degree']}, "
+        f"STRING {_num(h['avg_ppi_score'], 3)}"
+        for h in o["network_hubs"][:3]
     ]
     objective = "\n".join([
-        f"**Sample:** {d['sample_label'] or 'not reported'}",
-        f"**Somatic variants analysed:** {o['mutation_count'] if o['mutation_count'] is not None else 'not reported'} "
-        f"across {o['unique_genes'] if o['unique_genes'] is not None else 'not reported'} unique genes",
-        f"**SNVs with usable trinucleotide context:** {o['snvs_with_context'] if o['snvs_with_context'] is not None else 'not reported'}",
-        f"**SBS96 reconstruction cosine similarity:** {_num(o['sbs96_cosine_similarity'], 4)}"
-        + (f"  _(reference: {o['cosmic_reference']})_" if o["cosmic_reference"] else ""),
+        f"**{d['sample_label'] or 'Unlabelled sample'}** — "
+        f"{o['mutation_count'] if o['mutation_count'] is not None else '?'} variants across "
+        f"{o['unique_genes'] if o['unique_genes'] is not None else '?'} genes; "
+        f"{o['snvs_with_context'] if o['snvs_with_context'] is not None else '?'} SNVs with trinucleotide context; "
+        f"SBS96 cosine {_num(o['sbs96_cosine_similarity'], 4)}"
+        + (f" ({o['cosmic_reference']})" if o["cosmic_reference"] else "") + ".",
         "",
-        "**Dominant COSMIC mutational signatures**",
-        _bullets(sig_lines, "- No signature exposures were resolved for this sample."),
+        "**Top COSMIC signatures**",
+        _bullets(sig_lines, "- None resolved."),
         "",
-        "**Most disrupted Reactome pathways (direct overlap)**",
-        _bullets(pw_lines, "- No pathway reached the reporting threshold for this sample."),
+        "**Top disrupted Reactome pathways**",
+        _bullets(pw_lines, "- None reached the reporting threshold."),
         "",
-        "**Unmutated STRING network hubs adjacent to mutated genes**",
-        _bullets(hub_lines, "- No unmutated hub targets were identified."),
+        "**Unmutated STRING hubs**",
+        _bullets(hub_lines, "- None identified."),
     ])
     if o["signature_warning"]:
         objective += f"\n\n> **Signature caveat:** {o['signature_warning']}"
@@ -327,56 +325,47 @@ def _render_markdown(d: dict) -> dict:
     trunk = a["trunk"]
     if trunk:
         trunk_line = (
-            f"The trunk (clonal) population is **{trunk['clone_id']} — {trunk['role']}** "
-            f"at VAF {_num(trunk['vaf'], 4)} (CCF {_num(trunk['ccf'], 3)}), carrying "
-            f"{trunk['mutation_count'] if trunk['mutation_count'] is not None else 'an unreported number of'} mutations"
+            f"**Trunk {trunk['clone_id']} — {trunk['role']}**: VAF {_num(trunk['vaf'], 4)}, "
+            f"CCF {_num(trunk['ccf'], 3)}, "
+            f"{trunk['mutation_count'] if trunk['mutation_count'] is not None else '?'} mutations"
         )
         if trunk["mutated_genes"]:
-            trunk_line += f", representative genes: {', '.join(trunk['mutated_genes'][:8])}"
+            trunk_line += f" ({', '.join(trunk['mutated_genes'][:5])})"
         trunk_line += "."
     else:
         trunk_line = "No trunk clone was resolved from the available VAF distribution."
 
+    # Forecast outcome is folded into each branch line: as a separate block it
+    # simply restated the same two percentages.
+    outcome_by_clone = {f["clone_id"]: f.get("outcome") for f in a["forecasts"]}
     branch_lines = [
         f"- **{b['clone_id']} — {b['role']}**: VAF {_num(b['vaf'], 4)}, CCF {_num(b['ccf'], 3)}, "
-        f"{b['mutation_count']} mutations; projected final share "
-        f"{_pct(b['monotherapy_final_share_pct'])} under monotherapy vs "
-        f"{_pct(b['rotation_final_share_pct'])} under rotation"
+        f"{b['mutation_count']} mutations; mono {_pct(b['monotherapy_final_share_pct'])} "
+        f"vs rotation {_pct(b['rotation_final_share_pct'])}"
+        + (f" — **{outcome_by_clone[b['clone_id']]}**" if outcome_by_clone.get(b["clone_id"]) else "")
         + (f". {b['evidence_note']}" if b.get("evidence_note") else "")
-        + (f" ({b['evidence_ref']})" if b.get("evidence_ref") else "")
         for b in a["branches"]
-    ]
-    forecast_lines = [
-        f"- **{f['clone_id']} → {f['outcome']}**: "
-        f"{_pct(f['monotherapy_final_share_pct'])} under monotherapy vs "
-        f"{_pct(f['rotation_final_share_pct'])} under rotation"
-        for f in a["forecasts"]
     ]
 
     hidden = kp["hidden_resistant_branch"]
     if hidden and hidden.get("clone_id"):
         hidden_line = (
-            f"A low-VAF resistant branch was flagged: **{hidden['clone_id']}** "
-            f"({hidden.get('name') or 'unnamed'}), starting VAF {_num(hidden['starting_vaf'], 4)}, "
-            f"projected to reach {_pct(hidden['monotherapy_final_share_pct'])} of the tumour under "
-            f"continuous monotherapy but held to {_pct(hidden['rotation_final_share_pct'])} under rotation."
+            f"**Hidden resistant branch {hidden['clone_id']}** — starting VAF "
+            f"{_num(hidden['starting_vaf'], 4)}, reaching {_pct(hidden['monotherapy_final_share_pct'])} "
+            f"under monotherapy but held to {_pct(hidden['rotation_final_share_pct'])} under rotation."
         )
     else:
         hidden_line = "No low-VAF resistant branch was flagged by the rotation analysis."
 
     if kp.get("available"):
         lv_line = (
-            f"The Lotka-Volterra competition model projects a final tumour burden of "
-            f"{_num(kp['monotherapy_final_burden'], 4)} of carrying capacity under continuous "
-            f"monotherapy versus {_num(kp['rotation_final_burden'], 4)} under alternating rotation "
-            f"— a **{_pct(kp['burden_reduction_pct'], 1)} reduction**. "
-            f"First drug switch at **step {kp['switch_step']}** "
-            f"(cycle length {kp['cycle_length']} steps over {kp['total_steps']} steps, "
-            f"agents: {', '.join(kp['drugs_used'] or []) or 'not reported'}). "
-            f"Relapse is delayed by {kp['relapse_delay_steps']} steps "
-            f"(monotherapy relapse — {_step(sm['monotherapy_relapse_step'])}; "
-            f"rotation relapse — {_step(sm['rotation_relapse_step'])}; "
-            f"relapse threshold {_num(sm['relapse_threshold'], 2)} of capacity)."
+            f"**Lotka-Volterra**: final burden {_num(kp['monotherapy_final_burden'], 4)} "
+            f"(monotherapy) vs {_num(kp['rotation_final_burden'], 4)} (rotation) — "
+            f"**{_pct(kp['burden_reduction_pct'], 1)} reduction**. First switch at "
+            f"**step {kp['switch_step']}**, cycle {kp['cycle_length']} over {kp['total_steps']} steps "
+            f"({', '.join(kp['drugs_used'] or []) or 'agents not reported'}). "
+            f"Relapse delayed {kp['relapse_delay_steps']} steps "
+            f"(mono {_step(sm['monotherapy_relapse_step'])}; rotation {_step(sm['rotation_relapse_step'])})."
         )
     else:
         lv_line = "The therapy rotation simulation was not available for this sample."
@@ -389,18 +378,14 @@ def _render_markdown(d: dict) -> dict:
         )
 
     assessment = "\n".join([
-        f"**Clonal architecture:** {a['num_clones'] if a['num_clones'] is not None else 'an unreported number of'} "
-        f"clone(s) resolved; Shannon diversity **{_num(a['shannon_diversity'], 4)}**; "
-        f"estimated purity {_num(a['estimated_purity'], 3)}; "
-        f"{a['low_vaf_mutation_count'] if a['low_vaf_mutation_count'] is not None else 'an unreported number of'} low-VAF mutations.",
+        f"{a['num_clones'] if a['num_clones'] is not None else '?'} clone(s); Shannon "
+        f"**{_num(a['shannon_diversity'], 4)}**; purity {_num(a['estimated_purity'], 3)}; "
+        f"{a['low_vaf_mutation_count'] if a['low_vaf_mutation_count'] is not None else '?'} low-VAF mutations.",
         "",
         trunk_line,
         "",
-        "**Branch subclones**",
-        _bullets(branch_lines, "- No branch subclones were resolved."),
-        "",
-        "**Resistance forecast**",
-        _bullets(forecast_lines, "- No forecast outcomes were produced."),
+        "**Branch subclones and resistance forecast**",
+        _bullets(branch_lines, "- None resolved."),
         "",
         hidden_line,
         "",
@@ -409,64 +394,63 @@ def _render_markdown(d: dict) -> dict:
 
     # ---- P ----
     def _rows(rows):
+        # clone_context repeated identically on every row was pure noise; the
+        # tumour board table carries it.
         return [
-            f"- **{r['biomarker']}** ({r['clone_context']}) → _{r['predicted_therapy']}_ "
-            f"— {r['call']} [{r['evidence_ref']}]"
+            f"- **{r['biomarker']}** → _{r['predicted_therapy']}_ — {r['call']} · {r['evidence_ref']}"
             for r in rows
         ]
 
+    def _genes(lst, cap=12):
+        lst = lst or []
+        if not lst:
+            return "none identified"
+        head = ", ".join(lst[:cap])
+        return head + (f" (+{len(lst) - cap} more)" if len(lst) > cap else "")
+
     plan = "\n".join([
         "**Candidate targeted therapies (CIViC-linked)**",
-        _bullets(_rows(p["sensitivity_rows"]), "- No sensitivity-direction CIViC evidence matched this profile."),
+        _bullets(_rows(p["sensitivity_rows"][:5]), "- No sensitivity-direction evidence matched."),
         "",
         "**Resistance alerts**",
-        _bullets(_rows(p["resistance_rows"]), "- No resistance-direction CIViC evidence matched this profile."),
+        _bullets(_rows(p["resistance_rows"][:5]), "- No resistance-direction evidence matched."),
         "",
-        f"**Actionable mutated genes:** {', '.join(p['actionable_mutated_genes']) or 'none identified'}",
-        f"**Actionable network hub genes:** {', '.join(p['actionable_hub_genes']) or 'none identified'}",
+        f"**Actionable mutated genes:** {_genes(p['actionable_mutated_genes'])}",
+        f"**Actionable hub genes:** {_genes(p['actionable_hub_genes'])}",
         "",
-        "**Sequencing strategy implication**",
         (
-            f"- Rotation is projected to outperform monotherapy; consider the switch point at step "
-            f"{kp['switch_step']} as the modelled decision boundary."
+            f"Rotation outperforms monotherapy in the model; step {kp['switch_step']} is the "
+            "modelled switch point."
             if kp.get("available") and kp.get("switch_step") is not None
-            else "- No rotation schedule was produced for this sample."
+            else "No rotation schedule was produced."
         ),
-        "- All therapy associations above are computational matches to CIViC evidence records, "
-        "not treatment recommendations. Each requires molecular tumour board review against "
-        "disease context, prior therapy and trial eligibility.",
+        "Therapy associations are computational matches to CIViC records, not treatment "
+        "recommendations; each requires molecular tumour board review.",
     ])
 
-    # ---- Patient-friendly ----
-    friendly_bits = []
-    friendly_bits.append(
-        f"We looked at {o['mutation_count'] if o['mutation_count'] is not None else 'the'} DNA changes in this tumour sample."
-    )
+    # ---- Patient-friendly: 2-3 plain sentences, clinical qualifiers intact ----
+    bits = []
+    lead = f"We examined {o['mutation_count'] if o['mutation_count'] is not None else 'the'} DNA changes in this tumour sample"
     if o["top_signatures"]:
-        friendly_bits.append(
-            f"The pattern of those changes most closely matches a process labelled "
-            f"{o['top_signatures'][0]['signature']}, which accounts for about "
-            f"{_pct(o['top_signatures'][0]['contribution_pct'], 0)} of them."
-        )
+        lead += (f"; their pattern most closely matches a process labelled "
+                 f"{o['top_signatures'][0]['signature']}, about "
+                 f"{_pct(o['top_signatures'][0]['contribution_pct'], 0)} of them")
+    bits.append(lead + ".")
+    second = ""
     if a["num_clones"]:
-        friendly_bits.append(
-            f"The tumour appears to contain {a['num_clones']} distinct cell group(s) rather than one uniform mass."
-        )
-    if hidden and hidden.get("clone_id"):
-        friendly_bits.append(
-            "One of these groups is currently very small but is the kind that tends to survive a single "
-            "drug and grow back later."
-        )
+        second = f"The tumour contains {a['num_clones']} distinct cell group(s) rather than one uniform mass"
+        if hidden and hidden.get("clone_id"):
+            second += ", one of them a small subclonal population of the kind that tends to survive a single drug"
+        second += "."
     if kp.get("available"):
-        friendly_bits.append(
-            f"In a computer simulation, alternating between two drugs left roughly "
-            f"{_pct(kp['burden_reduction_pct'], 0)} less tumour at the end than staying on one drug."
-        )
-    friendly_bits.append(
-        "This is a research analysis produced by software. It is not a diagnosis and not a treatment "
-        "plan; a clinician must review it."
-    )
-    patient_summary = " ".join(friendly_bits)
+        second += (f" In simulation, alternating two drugs left about "
+                   f"{_pct(kp['burden_reduction_pct'], 0)} less tumour than staying on one.")
+    if second:
+        bits.append(second.strip())
+    bits.append("This is a research-use-only analysis produced by software, not a diagnosis or "
+                "treatment plan; any therapy named is associated with sensitivity in published "
+                "evidence and must be reviewed by a clinician.")
+    patient_summary = " ".join(bits)
 
     sections = {
         "subjective": subjective,
@@ -581,7 +565,7 @@ def _compact_facts(structured: dict) -> dict:
     """A small, bounded payload: enough to write the note, nothing more."""
     o, a, p = structured["objective"], structured["assessment"], structured["plan"]
     kp = a["rotation_kpis"]
-    rows = (p["sensitivity_rows"] or []) + (p["resistance_rows"] or [])
+    rows = (p["sensitivity_rows"] or [])[:5] + (p["resistance_rows"] or [])[:5]
     return {
         "sample_label": structured["sample_label"],
         "patient_context": structured["patient_context"],
@@ -589,9 +573,13 @@ def _compact_facts(structured: dict) -> dict:
         "unique_genes": o["unique_genes"],
         "sbs96_cosine_similarity": o["sbs96_cosine_similarity"],
         "cosmic_reference": o["cosmic_reference"],
-        "top_signatures": o["top_signatures"][:5],
-        "top_pathways": o["top_pathways"][:5],
-        "network_hubs": o["network_hubs"][:5],
+        # These caps MUST mirror what _render_markdown emits. The verifier
+        # derives its required tokens from this payload, so asking for a
+        # signature the note never prints would fail the deterministic note
+        # against itself.
+        "top_signatures": o["top_signatures"][:3],
+        "top_pathways": o["top_pathways"][:3],
+        "network_hubs": o["network_hubs"][:3],
         "num_clones": a["num_clones"],
         "shannon_diversity": a["shannon_diversity"],
         "trunk": a["trunk"],
@@ -603,7 +591,7 @@ def _compact_facts(structured: dict) -> dict:
             "relapse_delay_steps": kp["relapse_delay_steps"],
             "hidden_resistant_branch": kp["hidden_resistant_branch"],
         },
-        "tumor_board": rows[:8],
+        "tumor_board": rows,
     }
 
 

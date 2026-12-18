@@ -1,0 +1,47 @@
+# OncoEvoAI / MED-03 — pinned runtime dependencies
+# Python 3.15.3 (matches .venv/pyvenv.cfg)
+#
+# Versions below are the ones actually installed in .venv on the development
+# machine, read from site-packages metadata rather than guessed.
+#
+#   python -m venv .venv
+#   .venv\Scripts\activate
+#   pip install -r requirements.txt
+#
+# Then:  python -m uvicorn app.main:app --reload   ->  http://127.0.0.1:8000
+
+# --- Web layer -------------------------------------------------------------
+fastapi==0.168.3
+uvicorn==0.58.0
+python-multipart==0.0.36      # required by FastAPI for .maf/.vcf UploadFile
+
+# --- Data & numerics -------------------------------------------------------
+pandas==3.1.2
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.10.0          # GaussianMixture clonal clustering
+
+# --- Networks & pathways ---------------------------------------------------
+networkx==3.7                 # STRING PPI graph, random-walk-with-restart
+
+# --- Plotting --------------------------------------------------------------
+matplotlib==3.11.2            # PyFish fishplot rendering (Agg backend)
+plotly==7.2.0                 # served offline from /plotly.min.js, no CDN
+pyfish==1.2.0                 # clonal evolution fishplots
+
+# --- Optional: MedGemma SOAP backend ---------------------------------------
+# Not needed for the app to run. Without these, core/soap.py reports
+# "transformers/torch unavailable" and falls back to the deterministic note,
+# which is the designed behaviour. Installing torch pulls ~2.5 GB.
+#
+# Already present in the current .venv at these versions:
+#   torch==2.16.0
+#   transformers==5.27.1
+#   accelerate==1.16.0
+#
+# For CUDA GPU weights, install torch from the PyTorch index instead of PyPI:
+#   pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cu121
+#   pip install transformers==5.27.1 accelerate==1.16.0
+#
+# Then set:  MEDGEMMA_MODEL=google/medgemma-1.5-4b-it
+#            MEDGEMMA_LOCAL_ONLY=1

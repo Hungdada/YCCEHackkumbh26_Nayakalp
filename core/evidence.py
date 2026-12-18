@@ -260,6 +260,72 @@ def load_civic_tables(civic_dir: str | Path = "data/civic") -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Naive Top-10 Canonical Hotspot Baseline
+#
+# The comparator the pipeline is measured against: would a clinician scanning
+# only the ten most-mutated canonical oncogenes/tumour suppressors have found
+# anything actionable in this patient?
+#
+# Defined here, not in eval/run_eval.py, so the dashboard card and the cohort
+# benchmark can never quote different gene lists.
+# --------------------------------------------------------------------------- #
+TOP10_CANONICAL_GENES = {
+    "TP53", "KRAS", "PIK3CA", "BRAF", "EGFR",
+    "CTNNB1", "APC", "PTEN", "NRAS", "IDH1",
+}
+
+
+def baseline_top10_comparison(mutations, evidence_result: dict | None = None) -> dict:
+    """
+    Per-patient head-to-head against the naive top-10 hotspot baseline.
+
+    ``baseline_hit`` mirrors eval/run_eval.py exactly: the baseline "finds"
+    something only if one of the ten canonical genes is mutated. The pipeline
+    counts a finding from any of its three routes (direct CIViC gene,
+    unmutated STRING hub, or COSMIC signature rule).
+    """
+    genes = set()
+    if mutations is not None and not getattr(mutations, "empty", True) \
+            and "gene" in mutations.columns:
+        genes = {
+            str(g).upper() for g in mutations["gene"].dropna().unique()
+            if str(g).upper() not in ("", "UNKNOWN", "NAN")
+        }
+
+    matched = sorted(genes & TOP10_CANONICAL_GENES)
+    ev = evidence_result or {}
+    direct = list(ev.get("actionable_mutated_genes") or [])
+    hubs = list(ev.get("actionable_hub_genes") or [])
+    sigs = list(ev.get("actionable_signatures") or [])
+    total = len(direct) + len(hubs) + len(sigs)
+
+    baseline_hit = len(matched) > 0
+    pipeline_hit = total > 0
+
+    if pipeline_hit and not baseline_hit:
+        verdict = "BASELINE_BLIND"      # the case the project exists to catch
+    elif pipeline_hit and baseline_hit:
+        verdict = "BOTH_ACTIONABLE"
+    elif baseline_hit:
+        verdict = "BASELINE_ONLY"
+    else:
+        verdict = "NO_SIGNAL"
+
+    return {
+        "baseline_hit": baseline_hit,
+        "baseline_genes_matched": matched,
+        "baseline_gene_count": len(matched),
+        "baseline_panel_size": len(TOP10_CANONICAL_GENES),
+        "pipeline_hit": pipeline_hit,
+        "pipeline_finding_count": total,
+        "pipeline_direct_genes": len(direct),
+        "pipeline_hub_genes": len(hubs),
+        "pipeline_signature_rules": len(sigs),
+        "verdict": verdict,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Resistance Conflict Guard
 #
 # A sensitivity recommendation is only as good as the resistance evidence sitting

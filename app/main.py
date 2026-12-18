@@ -24,7 +24,7 @@ from core.pathways import (
 from core.clones import build_clone_tree_payload, estimate_clones, simulate_therapy
 from core.safety import run_safety_check
 from core.soap import generate_soap_note
-from core.evidence import load_civic_tables, lookup_evidence
+from core.evidence import baseline_top10_comparison, load_civic_tables, lookup_evidence
 from core.fishplot import render_fishplot_base64
 
 STATE: dict = {}
@@ -143,6 +143,7 @@ def _run_pipeline(df, label: str) -> dict:
     safety_res = run_safety_check(
         mutations=df, evidence_result=ev_res, clones_result=clone_res
     )
+    baseline_res = baseline_top10_comparison(df, ev_res)
 
     result = {
         "sample_label": label,
@@ -158,11 +159,74 @@ def _run_pipeline(df, label: str) -> dict:
         "fishplots": fishplots,
         "evidence": ev_res,
         "safety": safety_res,
+        "baseline_top10": baseline_res,
     }
     # Cache the most recent result so /api/soap can build a note without paying
     # for the full pipeline again. Single-user local dashboard, so one slot.
     STATE["last_result"] = result
     return result
+
+
+# Uploads are restricted to MAF and VCF. The extension is only the first gate:
+# a file renamed to .maf proves nothing, so the header is also inspected and
+# must look like the format it claims. The cohort file loaded at startup
+# (data/cohort/data_mutations.txt) does not pass through here.
+ALLOWED_UPLOAD_SUFFIXES = (".maf", ".vcf")
+_UPLOAD_SUFFIX_HELP = "Upload a .maf or .vcf file."
+
+# Any one of these in the header line is enough to call it a MAF.
+_MAF_HEADER_MARKERS = (
+    "hugo_symbol", "tumor_sample_barcode", "chromosome",
+    "start_position", "reference_allele", "tumor_seq_allele2",
+)
+
+
+def _check_upload_suffix(filename: str, role: str = "") -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_SUFFIXES:
+        shown = suffix or "no extension"
+        prefix = (role + ": ") if role else ""
+        raise HTTPException(
+            status_code=400,
+            detail=f"{prefix}{shown} is not accepted. {_UPLOAD_SUFFIX_HELP}",
+        )
+    return suffix
+
+
+def _check_upload_content(path: Path, suffix: str, role: str = "") -> None:
+    """Confirm the file really is the format its extension claims."""
+    prefix = (role + ": ") if role else ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            head = [fh.readline() for _ in range(200)]
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"{prefix}could not read the file ({exc}).")
+
+    if suffix == ".vcf":
+        for line in head:
+            low = line.strip().lower()
+            if low.startswith("##fileformat=vcf") or low.startswith("#chrom"):
+                return
+        raise HTTPException(
+            status_code=400,
+            detail=(f"{prefix}this does not look like a VCF: no '##fileformat=VCF' "
+                    "or '#CHROM' header line was found."),
+        )
+
+    # MAF: first non-comment, non-blank line is the column header.
+    for line in head:
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = {c.strip().strip('"').lower() for c in line.rstrip("\n").split("\t")}
+        if cols & set(_MAF_HEADER_MARKERS):
+            return
+        break
+    raise HTTPException(
+        status_code=400,
+        detail=(f"{prefix}this does not look like a MAF: the header has none of "
+                "Hugo_Symbol, Chromosome, Start_Position, Reference_Allele, "
+                "Tumor_Seq_Allele2 or Tumor_Sample_Barcode."),
+    )
 
 
 @app.post("/api/soap")
@@ -234,9 +298,7 @@ def analyze_cohort_sample(sample_id: str):
 
 @app.post("/api/analyze/upload")
 async def analyze_uploaded_file(file: UploadFile = File(...)):
-    suffix = Path(file.filename or "upload.maf").suffix.lower()
-    if suffix not in (".maf", ".txt", ".tsv", ".vcf"):
-        raise HTTPException(status_code=400, detail="Upload a .maf, .txt, .tsv, or .vcf file.")
+    suffix = _check_upload_suffix(file.filename)
 
     content = await file.read()
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -244,6 +306,7 @@ async def analyze_uploaded_file(file: UploadFile = File(...)):
         tmp_path = Path(tmp.name)
 
     try:
+        _check_upload_content(tmp_path, suffix)
         df = parse_mutations(tmp_path)
         if df.empty:
             raise HTTPException(status_code=400, detail="No valid mutations parsed from uploaded file.")
@@ -262,17 +325,13 @@ async def _pipeline_from_upload(file: UploadFile, role: str) -> tuple:
     Returns the pipeline result AND the parsed frame: the comparison needs the
     full observed gene set, which the result itself only carries as a count.
     """
-    suffix = Path(file.filename or "upload.maf").suffix.lower()
-    if suffix not in (".maf", ".txt", ".tsv", ".vcf"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"{role}: upload a .maf, .txt, .tsv, or .vcf file.",
-        )
+    suffix = _check_upload_suffix(file.filename, role)
     content = await file.read()
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(content)
         tmp_path = Path(tmp.name)
     try:
+        _check_upload_content(tmp_path, suffix, role)
         df = parse_mutations(tmp_path)
         if df.empty:
             raise HTTPException(status_code=400, detail=f"{role}: no valid mutations parsed.")
@@ -528,11 +587,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       display: flex; align-items: center; justify-content: space-between;
       gap: 20px; padding: 22px 34px;
     }
+    /* Same display stack and tracking as the hero headline, so the wordmark
+       reads as part of the same typographic system. No text-transform: the
+       capitalisation of OncoEvoAI is meaningful. */
     .hero-wordmark {
-      font-size: 14px; font-weight: 500; letter-spacing: -0.01em;
-      color: var(--text); text-transform: lowercase; white-space: nowrap;
+      font-family: var(--font-sans);
+      font-size: 16px; font-weight: 600; letter-spacing: -0.03em;
+      color: var(--text); white-space: nowrap;
     }
-    .hero-wordmark span { color: var(--muted); }
     .nav-pill {
       display: flex; align-items: center; gap: 2px;
       padding: 5px; border-radius: 999px;
@@ -580,7 +642,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-family: var(--font-mono); font-size: 12.5px; line-height: 1.65;
       color: var(--muted); letter-spacing: -0.01em;
     }
-    .hero-actions { display: flex; align-items: center; justify-content: center; gap: 20px; flex-wrap: wrap; }
+    .hero-actions { display: flex; align-items: center; justify-content: center; }
     .hero-primary {
       padding: 12px 26px; border-radius: 999px; border: none; cursor: pointer;
       background: #ffffff; color: #05070c;
@@ -588,13 +650,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
     }
     .hero-primary:hover { transform: translateY(-2px); box-shadow: 0 14px 38px rgba(255, 255, 255, 0.2); }
-    .hero-secondary {
-      background: none; border: none; cursor: pointer; padding: 6px 2px;
-      color: var(--muted); font-family: var(--font-sans); font-size: 13px; font-weight: 500;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-      transition: color 0.18s ease, border-color 0.18s ease;
-    }
-    .hero-secondary:hover { color: var(--text); border-color: rgba(255, 255, 255, 0.4); }
 
     /* ---- Bottom stage strip ---- */
     .stage-strip {
@@ -668,8 +723,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: var(--green);
       box-shadow: 0 0 0 4px rgba(52,211,153,0.18), 0 0 14px rgba(52,211,153,0.8);
     }
-    .brand h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: 0.2px; }
-    .brand small { display: block; font-size: 0.72rem; color: var(--muted); font-weight: 500; margin-top: 1px; }
+    .brand h1 {
+      margin: 0; font-family: var(--font-sans);
+      font-size: 1.3rem; font-weight: 600; letter-spacing: -0.02em;
+      line-height: 1.2; color: var(--text);
+    }
     .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     select, input[type="file"], input[type="text"], button {
       background: rgba(15, 25, 45, 0.9);
@@ -874,70 +932,79 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .nav-jump:hover { background: rgba(56, 189, 248, 0.12); color: var(--text); }
     .soap-controls {
-      display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;
-      margin-bottom: 14px;
+      display: grid;
+      grid-template-columns: minmax(280px, 1fr) auto;
+      gap: 18px 20px;
+      align-items: end;
+      margin: 4px 0 22px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
     }
-    .soap-ctx { flex: 1 1 420px; min-width: 280px; }
-    .soap-ctx label {
-      display: block; font-size: 12px; letter-spacing: 0.04em;
-      text-transform: uppercase; color: var(--muted); margin-bottom: 6px;
+    .soap-ctx { min-width: 0; }
+    .soap-ctx label, .soap-engine label {
+      display: block; font-size: 11px; letter-spacing: 0.06em;
+      text-transform: uppercase; color: var(--muted); margin-bottom: 8px;
     }
     .soap-ctx textarea {
-      width: 100%; min-height: 54px; resize: vertical;
-      background: rgba(8, 15, 30, 0.9); color: var(--text);
-      border: 1px solid var(--border); border-radius: 9px;
-      padding: 9px 11px; font-family: inherit; font-size: 13px; line-height: 1.5;
+      width: 100%; min-height: 62px; resize: vertical;
+      background: rgba(5, 8, 14, 0.7); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 11px 13px; font-family: inherit; font-size: 13px; line-height: 1.6;
+      box-sizing: border-box;
     }
     .soap-ctx textarea:focus { outline: none; border-color: var(--border-strong); }
-    .soap-engine { display: flex; flex-direction: column; gap: 6px; }
-    .soap-engine label {
-      font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted);
+    .soap-actions {
+      display: flex; align-items: end; gap: 12px; flex-wrap: wrap;
     }
+    .soap-engine { display: flex; flex-direction: column; }
     .soap-engine select {
-      background: rgba(8, 15, 30, 0.9); color: var(--text);
-      border: 1px solid var(--border); border-radius: 9px;
-      padding: 9px 11px; font-family: inherit; font-size: 13px; min-width: 232px;
+      background: rgba(5, 8, 14, 0.7); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 11px 13px; font-family: inherit; font-size: 13px; min-width: 236px;
     }
     .soap-engine select:focus { outline: none; border-color: var(--border-strong); }
-    .soap-badge.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.42); }
-    .soap-toggle {
-      display: inline-flex; align-items: center; gap: 8px;
-      color: var(--muted); font-size: 13px; cursor: pointer;
-      padding: 9px 12px; border: 1px solid var(--border); border-radius: 9px;
-      background: rgba(8, 15, 30, 0.6); white-space: nowrap;
-    }
-    .soap-toggle input { accent-color: var(--accent); cursor: pointer; }
     .soap-badge {
       display: inline-flex; align-items: center; gap: 6px;
-      font-size: 12px; font-weight: 700; letter-spacing: 0.03em;
-      padding: 5px 11px; border-radius: 999px; white-space: nowrap;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+      padding: 6px 12px; border-radius: 999px; white-space: nowrap;
     }
-    .soap-badge.offline { background: rgba(52, 211, 153, 0.14); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.35); }
-    .soap-badge.llm     { background: rgba(129, 140, 248, 0.16); color: var(--accent-2); border: 1px solid rgba(129, 140, 248, 0.4); }
-    .soap-badge.pending { background: rgba(148, 163, 184, 0.12); color: var(--muted); border: 1px solid var(--border); }
+    .soap-badge.offline { background: rgba(16, 185, 129, 0.13); color: var(--green); border: 1px solid rgba(16, 185, 129, 0.34); }
+    .soap-badge.llm     { background: rgba(59, 130, 246, 0.15); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
+    .soap-badge.warn    { background: rgba(245, 158, 11, 0.14); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.4); }
+    .soap-badge.pending { background: rgba(154, 164, 178, 0.1); color: var(--muted); border: 1px solid var(--border); }
+
+    /* The note itself: generous measure and clear separation between sections,
+       which is what makes a dense clinical summary scannable. */
     .soap-note {
-      background: rgba(8, 15, 30, 0.72); border: 1px solid var(--border);
-      border-radius: 11px; padding: 18px 20px; max-height: 620px; overflow-y: auto;
-      font-size: 13.5px; line-height: 1.68; color: #dbe4f0;
+      background: rgba(5, 8, 14, 0.55); border: 1px solid var(--border);
+      border-radius: 12px; padding: 26px 30px; max-height: 660px; overflow-y: auto;
+      font-size: 13.5px; line-height: 1.65; color: #dbe4f0;
     }
     .soap-note h3 {
-      margin: 20px 0 8px; font-size: 13px; letter-spacing: 0.08em;
-      text-transform: uppercase; color: var(--accent);
-      border-bottom: 1px solid var(--border); padding-bottom: 6px;
+      margin: 30px 0 12px; font-size: 11px; letter-spacing: 0.1em;
+      text-transform: uppercase; color: var(--accent-2); font-weight: 700;
+      border-bottom: 1px solid var(--border); padding-bottom: 9px;
     }
     .soap-note h3:first-child { margin-top: 0; }
-    .soap-note ul { margin: 6px 0 10px; padding-left: 20px; }
-    .soap-note li { margin-bottom: 4px; }
-    .soap-note strong { color: var(--text); }
+    .soap-note p { margin: 0 0 11px; }
+    .soap-note ul { margin: 8px 0 16px; padding-left: 20px; }
+    .soap-note li { margin-bottom: 7px; padding-left: 3px; }
+    .soap-note strong { color: var(--text); font-weight: 600; }
+    .soap-note em { color: #cbd5e1; font-style: normal; }
     .soap-note code {
-      background: rgba(56, 189, 248, 0.1); color: var(--accent);
-      padding: 1px 5px; border-radius: 4px; font-size: 12px;
+      background: rgba(56, 189, 248, 0.09); color: var(--accent-2);
+      padding: 1px 6px; border-radius: 4px; font-size: 12px;
     }
     .soap-note blockquote {
-      margin: 10px 0; padding: 8px 14px; border-left: 3px solid var(--amber);
-      background: rgba(251, 191, 36, 0.07); color: #e8d9b0;
+      margin: 14px 0; padding: 10px 16px; border-left: 2px solid var(--amber);
+      background: rgba(245, 158, 11, 0.06); color: #e8d9b0;
     }
-    .soap-meta { font-size: 12px; color: var(--muted); margin-top: 10px; }
+    @media (max-width: 880px) {
+      .soap-controls { grid-template-columns: 1fr; }
+      .soap-note { padding: 20px 18px; }
+    }
+
+    .soap-meta { font-size: 12px; color: var(--muted); margin-top: 14px; line-height: 1.55; }
 
     .tabs {
       display: flex; flex-wrap: wrap; gap: 8px;
@@ -1140,7 +1207,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <canvas id="heroCanvas" aria-hidden="true"></canvas>
 
   <nav class="hero-nav">
-    <div class="hero-wordmark reveal r1">med&#8209;03 <span>/ oncoevoai</span></div>
+    <div class="hero-wordmark reveal r1">OncoEvoAI</div>
     <div class="nav-pill reveal r1">
       <a href="#sec-overview" data-jump="all">Overview</a>
       <a href="#sec-sigs" data-jump="sigs">Signatures</a>
@@ -1162,7 +1229,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </p>
     <div class="hero-actions reveal r4">
       <button class="hero-primary" id="heroUpload">Upload .MAF Sample &rarr;</button>
-      <button class="hero-secondary" id="heroDemo">Explore Demo Workflow</button>
     </div>
   </div>
 
@@ -1183,15 +1249,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <header>
     <div class="brand">
       <div class="brand-dot"></div>
-      <div>
-        <h1>MED-03 Clinical Oncology &amp; Clonal Intelligence</h1>
-        <small>Offline COSMIC v3.4 &bull; STRING PPI &bull; Reactome &bull; Lotka-Volterra &bull; CIViC</small>
-      </div>
+      <h1>Clinical Oncology &amp; Clonal Intelligence</h1>
     </div>
     <div class="controls">
       <select id="sampleSelect"></select>
       <button id="runSampleBtn">Analyze Sample</button>
-      <input type="file" id="fileUpload" accept=".maf,.txt,.tsv,.vcf" />
+      <input type="file" id="fileUpload" accept=".maf,.vcf" />
       <button id="uploadBtn">Analyze File</button>
     </div>
   </header>
@@ -1219,6 +1282,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="kpi kpi-amber"><div class="label">Detected Clones</div><div class="val" id="kClones">-</div><div class="sub" id="kShannon">Shannon H = -</div></div>
       <div class="kpi kpi-green"><div class="label">Rotation Burden Drop</div><div class="val" id="kDrop" style="color:var(--green)">-</div><div class="sub" id="kDelay">Relapse delay: -</div></div>
       <div class="kpi"><div class="label">CIViC Actionable</div><div class="val" id="kCivic">-</div><div class="sub" id="kSigCount">- sig rules</div></div>
+      <div class="kpi" id="kBaselineCard"><div class="label">vs Top-10 Hotspot Baseline</div><div class="val" id="kBaseline" style="font-size:1.15rem;">-</div><div class="sub" id="kBaselineSub">Naive canonical-gene panel</div></div>
     </div>
 
     <!-- Signatures + Therapy Simulation -->
@@ -1359,16 +1423,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <textarea id="soapContext" rows="2"
             placeholder="e.g. 58F, adrenocortical carcinoma, post right adrenalectomy; rising cortisol on follow-up."></textarea>
         </div>
-        <div class="soap-engine">
-          <label for="soapEngine">Engine</label>
-          <select id="soapEngine">
-            <option value="deterministic" selected>Deterministic Offline</option>
-            <option value="ollama">Ollama (Local Server)</option>
-            <option value="medgemma">MedGemma (In-Process + Verifier)</option>
-          </select>
+        <div class="soap-actions">
+          <div class="soap-engine">
+            <label for="soapEngine">Engine</label>
+            <select id="soapEngine">
+              <option value="deterministic" selected>Deterministic Offline</option>
+              <option value="ollama">Ollama (Local Server)</option>
+              <option value="medgemma">MedGemma (In-Process + Verifier)</option>
+            </select>
+          </div>
+          <button id="soapGenBtn">Generate SOAP Note</button>
+          <button id="soapDownloadBtn" disabled style="opacity:0.5;">Download SOAP (.md)</button>
         </div>
-        <button id="soapGenBtn">Generate SOAP Note</button>
-        <button id="soapDownloadBtn" disabled style="opacity:0.5;">Download SOAP (.md)</button>
       </div>
       <div class="soap-note" id="soapNote">
         <p style="color:#94a3b8;margin:0;">Analyse a sample, then generate a SOAP note grounded
@@ -1392,12 +1458,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </summary>
       <div class="cmp-pickers">
         <div class="cmp-field">
-          <label for="cmpBaseline">Baseline file (.maf / .txt / .tsv / .vcf)</label>
-          <input type="file" id="cmpBaseline" accept=".maf,.txt,.tsv,.vcf" />
+          <label for="cmpBaseline">Baseline file (.maf / .vcf)</label>
+          <input type="file" id="cmpBaseline" accept=".maf,.vcf" />
         </div>
         <div class="cmp-field">
-          <label for="cmpFollowup">Follow-up file (.maf / .txt / .tsv / .vcf)</label>
-          <input type="file" id="cmpFollowup" accept=".maf,.txt,.tsv,.vcf" />
+          <label for="cmpFollowup">Follow-up file (.maf / .vcf)</label>
+          <input type="file" id="cmpFollowup" accept=".maf,.vcf" />
         </div>
         <button id="cmpBtn">Compare Biopsies</button>
       </div>
@@ -1686,12 +1752,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       go("#workspace");
       var inp = document.getElementById("fileUpload");
       if (inp) setTimeout(function () { inp.click(); }, reduced ? 0 : 520);
-    });
-    var demo = document.getElementById("heroDemo");
-    if (demo) demo.addEventListener("click", function () {
-      go("#workspace");
-      var run = document.getElementById("runSampleBtn");
-      if (run) setTimeout(function () { run.click(); }, reduced ? 0 : 520);
     });
   })();
   </script>
@@ -2256,6 +2316,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("kSigCount").textContent = `Direct / Hub • ${sigRules.length} sig rules`;
       document.getElementById("domSigBadge").textContent = sigs.length ? `Top: ${sigs[0].signature} (${sigs[0].contribution_pct}%)` : "No signature";
 
+      // Head-to-head against the naive top-10 canonical hotspot panel, for THIS
+      // patient. Values come from core/evidence.baseline_top10_comparison, which
+      // eval/run_eval.py shares, so the card and the cohort benchmark agree.
+      (function () {
+        const bl = data.baseline_top10 || {};
+        const card = document.getElementById("kBaselineCard");
+        const val = document.getElementById("kBaseline");
+        const sub = document.getElementById("kBaselineSub");
+        card.classList.remove("kpi-green", "kpi-amber");
+        const n = bl.pipeline_finding_count ?? 0;
+        const matched = bl.baseline_genes_matched || [];
+        const detail = `${bl.pipeline_direct_genes ?? 0} direct · ${bl.pipeline_hub_genes ?? 0} hub · ${bl.pipeline_signature_rules ?? 0} signature`;
+
+        if (bl.verdict === "BASELINE_BLIND") {
+          card.classList.add("kpi-green");
+          val.innerHTML = `<span style="color:var(--green)">Baseline blind</span>`;
+          sub.textContent = `0 of ${bl.baseline_panel_size ?? 10} canonical genes mutated — we find ${n} (${detail})`;
+        } else if (bl.verdict === "BOTH_ACTIONABLE") {
+          card.classList.add("kpi-amber");
+          val.innerHTML = `<span style="color:var(--amber)">Both actionable</span>`;
+          sub.textContent = `Baseline hits ${matched.join(", ")} — we find ${n} (${detail})`;
+        } else if (bl.verdict === "BASELINE_ONLY") {
+          card.classList.add("kpi-amber");
+          val.innerHTML = `<span style="color:var(--amber)">Baseline only</span>`;
+          sub.textContent = `Baseline hits ${matched.join(", ")} — pipeline found none`;
+        } else {
+          val.innerHTML = `<span style="color:var(--muted)">No signal</span>`;
+          sub.textContent = `Neither the baseline nor the pipeline found an actionable signal`;
+        }
+      })();
+
       // 1. COSMIC Signatures Bar Chart
       Plotly.newPlot("sigChart", [{
         type: "bar",
@@ -2718,7 +2809,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     document.getElementById("uploadBtn").addEventListener("click", async () => {
       const fileInput = document.getElementById("fileUpload");
-      if (!fileInput.files.length) { setStatus("Choose a .maf, .txt, or .vcf file first.", false); return; }
+      if (!fileInput.files.length) { setStatus("Choose a .maf or .vcf file first.", false); return; }
       const form = new FormData();
       form.append("file", fileInput.files[0]);
       setStatus(`Analyzing uploaded file: ${fileInput.files[0].name}...`, true);

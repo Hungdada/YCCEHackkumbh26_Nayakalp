@@ -18,13 +18,10 @@ from core.pathways import (
     analyze_pathways,
 )
 from core.clones import estimate_clones, simulate_therapy
-from core.evidence import load_civic_tables, lookup_evidence
+from core.evidence import TOP10_CANONICAL_GENES, load_civic_tables, lookup_evidence
 
-# Naive Top-10 Canonical Oncogene / Tumor-Suppressor Hotspot Baseline
-TOP10_CANONICAL_GENES = {
-    "TP53", "KRAS", "PIK3CA", "BRAF", "EGFR",
-    "CTNNB1", "APC", "PTEN", "NRAS", "IDH1",
-}
+# The baseline gene list lives in core/evidence.py so this benchmark and the
+# dashboard KPI card can never quote different panels.
 
 # Non-hotspot background genes for synthetic hotspot-free stage test tumors
 _NON_HOTSPOT_GENES = [
