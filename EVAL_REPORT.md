@@ -11,6 +11,7 @@
 | Repository | https://github.com/Hungdada/YCCEHackkumbh26_Nayakalp |
 | Freeze commit | `365f1bb70a62d12e83ccd1873e32700c3646fbc1` (`365f1bb`) |
 | Submission date | 19 December 2026 |
+| Run Command | uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload |
 
 **What the system does.** Takes one somatic cancer mutation file (`.maf` / `.vcf`) and returns four linked outputs: COSMIC v3.4 mutational-signature exposures, pathway and network disruption over STRING + Reactome, clonal architecture with a Lotka–Volterra drug-resistance forecast, and CIViC-cited therapy evidence with a resistance-conflict safety check. It runs fully offline — no CDN, no API key, no network call at any point.
 
